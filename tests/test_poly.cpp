@@ -259,6 +259,84 @@ void test_residue_and_residuez() {
     check_near(rz_tri->r[2].real(), 1.0, 1e-12, "residuez triple r2");
 }
 
+void test_deriv_product_and_tf_zp() {
+    // (x - 1)(x + 1) = x^2 - 1 -> d/dx = 2x -> {2.0, 0.0}
+    const keel::f64 a[2] = {1.0, -1.0};
+    const keel::f64 b[2] = {1.0, 1.0};
+    auto dp = stem::poly::deriv_product(a, b);
+    check(dp.size() == 2, "deriv_product size");
+    check_near(dp[0], 2.0, 1e-14, "deriv_product[0]");
+    check_near(dp[1], 0.0, 1e-14, "deriv_product[1]");
+
+    // Leading zeros stripped: (0*x + 2) * (0*x + 3) = 0*x^2 + 0*x + 6 -> d/dx = {0.0}
+    const keel::f64 za[2] = {0.0, 2.0};
+    const keel::f64 zb[2] = {0.0, 3.0};
+    auto dpz = stem::poly::deriv_product(za, zb);
+    check(dpz.size() == 1 && keel::abs(dpz[0]) < 1e-15, "deriv_product constant zero");
+
+    auto dpe = stem::poly::deriv_product(keel::ArrayRef<keel::f64>(), b);
+    check(dpe.size() == 1 && keel::abs(dpe[0]) < 1e-15, "deriv_product empty");
+
+    // tf2zp: H(s) = 2*(s + 3) / ((s + 1)(s + 2)) = (2s + 6) / (s^2 + 3s + 2)
+    const keel::f64 tf_b[2] = {2.0, 6.0};
+    const keel::f64 tf_a[3] = {1.0, 3.0, 2.0};
+    auto zpk = stem::poly::tf2zp(tf_b, tf_a);
+    check(zpk.is_ok(), "tf2zp ok");
+    check(zpk->z.size() == 1 && zpk->p.size() == 2, "tf2zp sizes");
+    check_near(zpk->k, 2.0, 1e-14, "tf2zp gain");
+    check_near(zpk->z[0].real(), -3.0, 1e-13, "tf2zp zero");
+
+    // tf2zp with leading zeros in b and all-zero / empty b
+    const keel::f64 tf_b_lead[3] = {0.0, 4.0, -8.0};
+    auto zpk_lead = stem::poly::tf2zp(tf_b_lead, tf_a);
+    check(zpk_lead.is_ok() && zpk_lead->z.size() == 1, "tf2zp leading zero b");
+    check_near(zpk_lead->k, 4.0, 1e-14, "tf2zp leading zero gain");
+    check_near(zpk_lead->z[0].real(), 2.0, 1e-13, "tf2zp leading zero root");
+
+    const keel::f64 tf_b_zero[2] = {0.0, 0.0};
+    auto zpk_zero = stem::poly::tf2zp(tf_b_zero, tf_a);
+    check(zpk_zero.is_ok() && zpk_zero->z.empty() && zpk_zero->p.size() == 2,
+          "tf2zp all-zero b");
+    check_near(zpk_zero->k, 0.0, 1e-15, "tf2zp all-zero k");
+
+    auto zpk_empty_b = stem::poly::tf2zp(keel::ArrayRef<keel::f64>(), tf_a);
+    check(zpk_empty_b.is_ok() && zpk_empty_b->z.empty() && zpk_empty_b->k == 0.0,
+          "tf2zp empty b");
+
+    const keel::f64 tf_a_bad[2] = {0.0, 1.0};
+    check(stem::poly::tf2zp(tf_b, tf_a_bad).is_err(), "tf2zp a[0]==0 rejected");
+    check(stem::poly::tf2zp(tf_b, keel::ArrayRef<keel::f64>()).is_err(), "tf2zp empty a rejected");
+    const keel::f64 tf_nan[2] = {1.0, keel::kNaN};
+    check(stem::poly::tf2zp(tf_nan, tf_a).is_err(), "tf2zp NaN b rejected");
+
+    // zp2tf: strictly proper pads leading zero in num
+    auto tf_rt = stem::poly::zp2tf(zpk->z, zpk->p, zpk->k);
+    check(tf_rt.num.size() == 3 && tf_rt.den.size() == 3, "zp2tf padded size");
+    check_near(tf_rt.num[0], 0.0, 1e-14, "zp2tf num[0] pad");
+    check_near(tf_rt.num[1], 2.0, 1e-13, "zp2tf num[1]");
+    check_near(tf_rt.num[2], 6.0, 1e-13, "zp2tf num[2]");
+    check_near(tf_rt.den[0], 1.0, 1e-14, "zp2tf den[0]");
+    check_near(tf_rt.den[1], 3.0, 1e-13, "zp2tf den[1]");
+    check_near(tf_rt.den[2], 2.0, 1e-13, "zp2tf den[2]");
+
+    // zp2tf: improper (more zeros than poles)
+    const keel::c64 imp_z[2] = {keel::c64(-1.0, 0.0), keel::c64(-2.0, 0.0)};
+    const keel::c64 imp_p[1] = {keel::c64(-3.0, 0.0)};
+    auto tf_imp = stem::poly::zp2tf(imp_z, imp_p, 5.0);
+    check(tf_imp.num.size() == 3 && tf_imp.den.size() == 2, "zp2tf improper sizes");
+    check_near(tf_imp.num[0], 5.0, 1e-14, "zp2tf improper num[0]");
+    check_near(tf_imp.num[1], 15.0, 1e-14, "zp2tf improper num[1]");
+    check_near(tf_imp.num[2], 10.0, 1e-14, "zp2tf improper num[2]");
+
+    // has_significant_imag
+    const keel::c64 c_clean[2] = {keel::c64(10.0, 1e-13), keel::c64(-2.0, -5e-13)};
+    const keel::c64 c_dirty[2] = {keel::c64(1.0, 0.0), keel::c64(0.0, 1e-6)};
+    check(!stem::poly::has_significant_imag(c_clean), "has_significant_imag below tol");
+    check(stem::poly::has_significant_imag(c_dirty), "has_significant_imag above tol");
+    check(!stem::poly::has_significant_imag(keel::ArrayRef<keel::c64>()),
+          "has_significant_imag empty");
+}
+
 void dump_f64_array(const char* name, keel::ArrayRef<keel::f64> v) {
     keel::print("%s:", name);
     for (keel::usize i = 0; i < v.size(); ++i) {
@@ -411,6 +489,7 @@ int main(int argc, char** argv) {
     test_arith_and_calculus();
     test_polyfit_and_pade();
     test_residue_and_residuez();
+    test_deriv_product_and_tf_zp();
     if (g_failures == 0) {
         keel::println("ALL stem::poly TESTS PASSED");
         return 0;

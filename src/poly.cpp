@@ -718,6 +718,14 @@ Array<f64> deriv(ArrayRef<f64> p, Allocator* alloc) {
     return d;
 }
 
+Array<f64> deriv_product(ArrayRef<f64> a, ArrayRef<f64> b, Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> prod = mul(a, b, scratch.allocator());
+    Array<f64> d = deriv(ArrayRef<f64>(prod.data(), prod.size()), alloc);
+    trim_leading_zeros(d);
+    return d;
+}
+
 Result<DerivRatioResult> deriv_ratio(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
     usize a_off = 0;
     while (a_off + 1 < a.size() && a[a_off] == 0.0) ++a_off;
@@ -1397,6 +1405,51 @@ Result<ResidueResult> residuez(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* allo
 
     out.p = Array<c64>::from(poles.as_ref(), alloc);
     return out;
+}
+
+// ============================================================================
+// Transfer-Function / Zero-Pole-Gain Conversions & Complex Tolerance Helpers
+// ============================================================================
+
+Result<Tf2ZpResult> tf2zp(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
+    if (a.empty() || a[0] == 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    usize bnz = 0;
+    while (bnz < b.size() && b[bnz] == 0.0) ++bnz;
+    KEEL_TRY_ASSIGN(Array<c64> p_roots, roots(a, alloc));
+    if (b.empty() || bnz == b.size()) {
+        return Tf2ZpResult{Array<c64>(alloc), move(p_roots), 0.0};
+    }
+    KEEL_TRY_ASSIGN(Array<c64> z_roots, roots(b, alloc));
+    const f64 k = b[bnz] / a[0];
+    return Tf2ZpResult{move(z_roots), move(p_roots), k};
+}
+
+Zp2TfResult zp2tf(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, Allocator* alloc) {
+    Array<f64> b_raw = from_roots(z, alloc);
+    for (usize i = 0; i < b_raw.size(); ++i) {
+        b_raw[i] *= k;
+    }
+    Array<f64> a_raw = from_roots(p, alloc);
+    if (b_raw.size() < a_raw.size()) {
+        const usize pad = a_raw.size() - b_raw.size();
+        Array<f64> num(alloc);
+        num.resize(a_raw.size());
+        for (usize i = 0; i < pad; ++i) num[i] = 0.0;
+        for (usize i = 0; i < b_raw.size(); ++i) num[pad + i] = b_raw[i];
+        return Zp2TfResult{move(num), move(a_raw)};
+    }
+    return Zp2TfResult{move(b_raw), move(a_raw)};
+}
+
+bool has_significant_imag(ArrayRef<c64> v, f64 rel_tol) noexcept {
+    for (usize i = 0; i < v.size(); ++i) {
+        if (keel::abs(v[i].imag()) > rel_tol * (keel::abs(v[i].real()) + 1.0)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace stem::poly

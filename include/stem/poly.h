@@ -94,6 +94,9 @@ struct DivResult {
 [[nodiscard]] Result<usize> deriv_into(ArrayRef<f64> p, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Array<f64> deriv(ArrayRef<f64> p, Allocator* alloc = nullptr);
 
+/// Derivative of product d/dx (a(x) * b(x)) with canonical leading zeros trimmed.
+[[nodiscard]] Array<f64> deriv_product(ArrayRef<f64> a, ArrayRef<f64> b, Allocator* alloc = nullptr);
+
 struct DerivRatioResult {
     Array<f64> num;
     Array<f64> den;
@@ -146,5 +149,29 @@ struct ResidueResult {
 /// z-domain partial fraction expansion of B(z^-1) / A(z^-1) (ascending powers of z^-1).
 /// Supports both simple and repeated poles.
 [[nodiscard]] Result<ResidueResult> residuez(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc = nullptr);
+
+// ============================================================================
+// Transfer-Function / Zero-Pole-Gain Conversions & Complex Tolerance Helpers
+// ============================================================================
+
+struct Tf2ZpResult {
+    Array<c64> z;
+    Array<c64> p;
+    f64 k = 0.0;
+};
+
+struct Zp2TfResult {
+    Array<f64> num;
+    Array<f64> den;
+};
+
+/// Convert transfer function B(s)/A(s) to zero-pole-gain form (z, p, k).
+[[nodiscard]] Result<Tf2ZpResult> tf2zp(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc = nullptr);
+
+/// Convert zero-pole-gain (z, p, k) to transfer function num(s)/den(s) (`num.size() >= den.size()`).
+[[nodiscard]] Zp2TfResult zp2tf(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, Allocator* alloc = nullptr);
+
+/// Returns true iff any element in `v` has `|imag| > rel_tol * (|real| + 1.0)`.
+[[nodiscard]] bool has_significant_imag(ArrayRef<c64> v, f64 rel_tol = 1e-12) noexcept;
 
 } // namespace stem::poly
