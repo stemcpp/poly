@@ -119,6 +119,62 @@ struct DerivRatioResult {
 [[nodiscard]] Result<Array<f64>> polyfit(ArrayRef<f64> x, ArrayRef<f64> y, i32 deg,
                                          Allocator* alloc = nullptr);
 
+struct PolyfitStatsResult {
+    Array<f64> coeffs;
+    Array<f64> r; ///< Upper-triangular Cholesky factor of V'V, column-major (np x np)
+    f64 df = 0.0;
+    f64 normr = 0.0;
+    f64 rsquared = 0.0;
+    f64 mu0 = 0.0;
+    f64 mu1 = 1.0;
+
+    PolyfitStatsResult() noexcept = default;
+    explicit PolyfitStatsResult(Allocator* alloc) noexcept : coeffs(alloc), r(alloc) {}
+};
+
+/// Least-squares polynomial fit with optional centering/scaling and regression statistics.
+[[nodiscard]] Result<PolyfitStatsResult> polyfit_with_stats(ArrayRef<f64> x, ArrayRef<f64> y,
+                                                            i32 deg, bool center,
+                                                            Allocator* alloc = nullptr);
+
+/// Center and scale query points: `out[i] = (x[i] - mu0) / (mu1 != 0 ? mu1 : 1)`.
+[[nodiscard]] Error polyval_center(ArrayRef<f64> x, f64 mu0, f64 mu1,
+                                   MutArrayRef<f64> out) noexcept;
+
+/// Prediction-interval standard error estimate `delta = normr/sqrt(df) * sqrt(1 + ||V * R^-1||^2)`.
+[[nodiscard]] Error polyval_delta(ArrayRef<f64> x, MatRef<f64> r_mat, f64 df, f64 normr,
+                                  MutArrayRef<f64> out_delta, Allocator* scratch_alloc = nullptr);
+
+// ============================================================================
+// Lattice / Ladder Filter to Transfer Function (latc2tf)
+// ============================================================================
+
+enum class LatticeMode : keel::u8 {
+    Fir = 0,
+    Iir = 1,
+    Allpole = 2,
+    Allpass = 3,
+    Min = 4,
+    Max = 5,
+};
+
+struct LatticeTfResult {
+    Array<c64> num;
+    Array<c64> den;
+    bool den_is_unity = false;
+
+    LatticeTfResult() noexcept = default;
+    explicit LatticeTfResult(Allocator* alloc) noexcept : num(alloc), den(alloc) {}
+};
+
+/// Convert lattice reflection coefficients `k` to transfer-function numerator/denominator.
+[[nodiscard]] Result<LatticeTfResult> latc2tf(ArrayRef<c64> k, LatticeMode mode,
+                                              Allocator* alloc = nullptr);
+
+/// Convert ARMA lattice reflection `k` and ladder `v` coefficients to transfer function.
+[[nodiscard]] Result<LatticeTfResult> latc2tf_ladder(ArrayRef<c64> k, ArrayRef<c64> v,
+                                                     Allocator* alloc = nullptr);
+
 // ============================================================================
 // Pade Time-Delay Approximant of exp(-t * s)
 // ============================================================================

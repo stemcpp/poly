@@ -922,6 +922,307 @@ Result<Array<f64>> polyfit(ArrayRef<f64> x, ArrayRef<f64> y, i32 deg, Allocator*
     return coeffs;
 }
 
+namespace {
+
+Error polyfit_core_stats(const f64* xx, const f64* yd, usize m, i32 deg,
+                         f64* p_out, f64* r_out, f64& normr, f64& df,
+                         Allocator* salloc) {
+    const usize np = as<usize>(deg) + 1;
+    if (np > m && m > 0) {
+        const usize sub_np = m;
+        Array<f64> sub_p(sub_np, salloc);
+        Array<f64> sub_r(sub_np * sub_np, salloc);
+        KEEL_TRY(polyfit_core_stats(xx, yd, m, as<i32>(sub_np - 1), sub_p.data(), sub_r.data(),
+                                    normr, df, salloc));
+        const usize offset = np - sub_np;
+        for (usize j = 0; j < offset; ++j) p_out[j] = 0.0;
+        for (usize j = 0; j < sub_np; ++j) p_out[offset + j] = sub_p[j];
+        for (usize i = 0; i < np * np; ++i) r_out[i] = 0.0;
+        for (usize c = 0; c < sub_np; ++c) {
+            for (usize r = 0; r < sub_np; ++r) {
+                r_out[(offset + r) + (offset + c) * np] = sub_r[r + c * sub_np];
+            }
+        }
+        return Error::ok();
+    }
+
+    Array<f64> v(m * np, salloc);
+    for (usize i = 0; i < m; ++i) {
+        for (usize j = 0; j < np; ++j) {
+            v[j * m + i] = keel::pow(xx[i], as<f64>(as<i32>(deg) - as<i32>(j)));
+        }
+    }
+
+    Array<f64> vtv(np * np, salloc);
+    for (usize r = 0; r < np; ++r) {
+        for (usize c = 0; c < np; ++c) {
+            f64 s = 0.0;
+            for (usize i = 0; i < m; ++i) {
+                s += v[r * m + i] * v[c * m + i];
+            }
+            vtv[c * np + r] = s;
+        }
+    }
+
+    Array<f64> vty(np, salloc);
+    for (usize r = 0; r < np; ++r) {
+        f64 s = 0.0;
+        for (usize i = 0; i < m; ++i) {
+            s += v[r * m + i] * yd[i];
+        }
+        vty[r] = s;
+    }
+
+    Array<f64> aug(np * (np + 1), salloc);
+    for (usize r = 0; r < np; ++r) {
+        for (usize c = 0; c < np; ++c) aug[r * (np + 1) + c] = vtv[c * np + r];
+        aug[r * (np + 1) + np] = vty[r];
+    }
+
+    for (usize k = 0; k < np; ++k) {
+        usize max_row = k;
+        f64 max_val = keel::abs(aug[k * (np + 1) + k]);
+        for (usize r = k + 1; r < np; ++r) {
+            const f64 av = keel::abs(aug[r * (np + 1) + k]);
+            if (av > max_val) {
+                max_val = av;
+                max_row = r;
+            }
+        }
+        if (max_row != k) {
+            for (usize c = 0; c <= np; ++c) {
+                swap(aug[k * (np + 1) + c], aug[max_row * (np + 1) + c]);
+            }
+        }
+        const f64 pivot = aug[k * (np + 1) + k];
+        if (keel::abs(pivot) < 1e-15) {
+            return ErrorCode::Singular;
+        }
+        for (usize c = k; c <= np; ++c) aug[k * (np + 1) + c] /= pivot;
+        for (usize r = 0; r < np; ++r) {
+            if (r == k) continue;
+            const f64 f = aug[r * (np + 1) + k];
+            for (usize c = k; c <= np; ++c) aug[r * (np + 1) + c] -= f * aug[k * (np + 1) + c];
+        }
+    }
+    for (usize j = 0; j < np; ++j) p_out[j] = aug[j * (np + 1) + np];
+
+    for (usize i = 0; i < np * np; ++i) r_out[i] = 0.0;
+    for (usize j = 0; j < np; ++j) {
+        f64 d = vtv[j * np + j];
+        for (usize k = 0; k < j; ++k) d -= r_out[k + j * np] * r_out[k + j * np];
+        d = (d > 0.0) ? keel::sqrt(d) : 0.0;
+        r_out[j + j * np] = d;
+        for (usize i = j + 1; i < np; ++i) {
+            f64 s = vtv[i * np + j];
+            for (usize k = 0; k < j; ++k) s -= r_out[k + j * np] * r_out[k + i * np];
+            r_out[j + i * np] = (d != 0.0) ? (s / d) : 0.0;
+        }
+    }
+
+    f64 ss = 0.0;
+    for (usize i = 0; i < m; ++i) {
+        f64 yi = 0.0;
+        for (usize j = 0; j < np; ++j) yi += v[j * m + i] * p_out[j];
+        const f64 e = yd[i] - yi;
+        ss += e * e;
+    }
+    normr = keel::sqrt(ss);
+    df = (m > np) ? as<f64>(m - np) : 0.0;
+    return Error::ok();
+}
+
+} // namespace
+
+Result<PolyfitStatsResult> polyfit_with_stats(ArrayRef<f64> x, ArrayRef<f64> y, i32 deg,
+                                              bool center, Allocator* alloc) {
+    const usize m = x.size();
+    if (m == 0 || y.size() != m || deg < 0 || !all_finite_f64(x) || !all_finite_f64(y)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize np = as<usize>(deg) + 1;
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    Array<f64> xx(m, salloc);
+
+    f64 mu0 = 0.0;
+    f64 mu1 = 1.0;
+    if (center) {
+        f64 s = 0.0;
+        for (usize i = 0; i < m; ++i) s += x[i];
+        mu0 = s / as<f64>(m);
+        f64 var_sum = 0.0;
+        for (usize i = 0; i < m; ++i) {
+            const f64 d = x[i] - mu0;
+            var_sum += d * d;
+        }
+        mu1 = (m > 1) ? keel::sqrt(var_sum / as<f64>(m - 1)) : 0.0;
+        if (mu1 == 0.0) mu1 = 1.0;
+        for (usize i = 0; i < m; ++i) xx[i] = (x[i] - mu0) / mu1;
+    } else {
+        for (usize i = 0; i < m; ++i) xx[i] = x[i];
+    }
+
+    PolyfitStatsResult out(alloc);
+    out.coeffs.resize(np);
+    out.r.resize(np * np);
+    out.mu0 = mu0;
+    out.mu1 = mu1;
+
+    KEEL_TRY(polyfit_core_stats(xx.data(), y.data(), m, deg, out.coeffs.data(), out.r.data(),
+                                out.normr, out.df, salloc));
+
+    f64 y_mean = 0.0;
+    for (usize i = 0; i < m; ++i) y_mean += y[i];
+    y_mean /= as<f64>(m);
+    f64 sstot = 0.0;
+    for (usize i = 0; i < m; ++i) {
+        const f64 d = y[i] - y_mean;
+        sstot += d * d;
+    }
+    out.rsquared = 1.0 - (out.normr * out.normr) / sstot;
+    return out;
+}
+
+Error polyval_center(ArrayRef<f64> x, f64 mu0, f64 mu1, MutArrayRef<f64> out) noexcept {
+    const usize n = x.size();
+    if (out.size() < n) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 scale = (mu1 != 0.0) ? mu1 : 1.0;
+    for (usize i = 0; i < n; ++i) {
+        out[i] = (x[i] - mu0) / scale;
+    }
+    return Error::ok();
+}
+
+Error polyval_delta(ArrayRef<f64> x, MatRef<f64> r_mat, f64 df, f64 normr,
+                    MutArrayRef<f64> out_delta, Allocator* scratch_alloc) {
+    const usize np = r_mat.rows();
+    const usize nx = x.size();
+    if (np == 0 || r_mat.cols() != np || out_delta.size() < nx) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 deg = as<i32>(np) - 1;
+    const f64 scale = (df > 0.0) ? (normr / keel::sqrt(df)) : 0.0;
+    const f64* r_ptr = r_mat.data();
+
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    MutArrayRef<f64> vrow = scratch.alloc_slice<f64>(np);
+    MutArrayRef<f64> erow = scratch.alloc_slice<f64>(np);
+    for (usize i = 0; i < nx; ++i) {
+        for (usize j = 0; j < np; ++j) {
+            vrow[j] = keel::pow(x[i], as<f64>(deg - as<i32>(j)));
+        }
+        for (usize c = 0; c < np; ++c) {
+            f64 s = vrow[c];
+            for (usize k = 0; k < c; ++k) s -= erow[k] * r_ptr[k + c * np];
+            const f64 rcc = r_ptr[c + c * np];
+            erow[c] = (rcc != 0.0) ? (s / rcc) : 0.0;
+        }
+        f64 ss = 0.0;
+        for (usize j = 0; j < np; ++j) ss += erow[j] * erow[j];
+        out_delta[i] = scale * keel::sqrt(1.0 + ss);
+    }
+    return Error::ok();
+}
+
+// ============================================================================
+// Lattice / Ladder Filter to Transfer Function (latc2tf)
+// ============================================================================
+
+namespace {
+
+Result<LatticeTfResult> latc2tf_impl(ArrayRef<c64> k, bool has_ladder, ArrayRef<c64> v,
+                                     LatticeMode mode, Allocator* alloc) {
+    LatticeTfResult out(alloc);
+    const usize nk = k.size();
+    const usize nv = has_ladder ? v.size() : usize{0};
+    if (nk == 0 && (!has_ladder || nv == 0)) {
+        return out;
+    }
+
+    const usize m_ord = has_ladder ? max(nk, (nv > 0 ? nv - 1 : usize{0})) : nk;
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+
+    Array<c64> j_poly(1, c64(1.0, 0.0), sa);
+    Array<Array<c64>> b_rows(sa);
+    if (has_ladder) {
+        b_rows.reserve(m_ord + 1);
+        b_rows.push_back(j_poly.clone(sa));
+    }
+
+    for (usize m = 1; m <= m_ord; ++m) {
+        const c64 km = (m - 1 < nk) ? k[m - 1] : c64(0.0, 0.0);
+        Array<c64> b_prev(m, sa);
+        for (usize j = 0; j < m; ++j) {
+            b_prev[j] = keel::conj(j_poly[m - 1 - j]);
+        }
+        Array<c64> j_next(m + 1, c64(0.0, 0.0), sa);
+        for (usize j = 0; j < m; ++j) j_next[j] += j_poly[j];
+        for (usize j = 0; j < m; ++j) j_next[j + 1] += km * b_prev[j];
+        j_poly = move(j_next);
+
+        if (has_ladder) {
+            Array<c64> bm(m + 1, sa);
+            for (usize j = 0; j <= m; ++j) bm[j] = keel::conj(j_poly[m - j]);
+            b_rows.push_back(move(bm));
+        }
+    }
+
+    if (has_ladder) {
+        out.num.resize(m_ord + 1);
+        for (usize j = 0; j <= m_ord; ++j) out.num[j] = c64(0.0, 0.0);
+        for (usize m = 0; m <= m_ord; ++m) {
+            const c64 vm = (m < nv) ? v[m] : c64(0.0, 0.0);
+            const Array<c64>& row = b_rows[m];
+            for (usize j = 0; j < row.size(); ++j) {
+                out.num[j] += vm * row[j];
+            }
+        }
+        out.den = Array<c64>::from(j_poly.as_ref(), alloc);
+        return out;
+    }
+
+    Array<c64> j_rev(m_ord + 1, sa);
+    for (usize j = 0; j <= m_ord; ++j) {
+        j_rev[j] = keel::conj(j_poly[m_ord - j]);
+    }
+
+    if (mode == LatticeMode::Allpole || mode == LatticeMode::Iir) {
+        out.num.resize(m_ord + 1);
+        for (usize j = 0; j <= m_ord; ++j) out.num[j] = c64(0.0, 0.0);
+        out.num[0] = c64(1.0, 0.0);
+        out.den = Array<c64>::from(j_poly.as_ref(), alloc);
+    } else if (mode == LatticeMode::Allpass) {
+        out.num = Array<c64>::from(j_rev.as_ref(), alloc);
+        out.den = Array<c64>::from(j_poly.as_ref(), alloc);
+    } else if (mode == LatticeMode::Max) {
+        out.num = Array<c64>::from(j_rev.as_ref(), alloc);
+        out.den.resize(1);
+        out.den[0] = c64(1.0, 0.0);
+        out.den_is_unity = true;
+    } else {
+        out.num = Array<c64>::from(j_poly.as_ref(), alloc);
+        out.den.resize(1);
+        out.den[0] = c64(1.0, 0.0);
+        out.den_is_unity = true;
+    }
+    return out;
+}
+
+} // namespace
+
+Result<LatticeTfResult> latc2tf(ArrayRef<c64> k, LatticeMode mode, Allocator* alloc) {
+    return latc2tf_impl(k, false, ArrayRef<c64>{}, mode, alloc);
+}
+
+Result<LatticeTfResult> latc2tf_ladder(ArrayRef<c64> k, ArrayRef<c64> v, Allocator* alloc) {
+    return latc2tf_impl(k, true, v, LatticeMode::Fir, alloc);
+}
+
 // ============================================================================
 // Pade Time-Delay Approximant
 // ============================================================================

@@ -478,6 +478,81 @@ void dump_reference() {
     dump_f64_array("residuez2_k", rz2->k);
 }
 
+void test_polyfit_stats_polyval_delta_and_latc2tf() {
+    // polyfit_with_stats + polyval_center + polyval_delta
+    const keel::f64 x[5] = {0.0, 1.0, 2.0, 3.0, 4.0};
+    const keel::f64 y[5] = {1.0, 3.0, 7.0, 13.0, 21.0}; // y = x^2 + x + 1
+    auto pf = stem::poly::polyfit_with_stats(x, y, 2, false);
+    check(pf.is_ok(), "polyfit_with_stats uncentered ok");
+    check(pf->coeffs.size() == 3, "polyfit_with_stats coeffs size");
+    check_near(pf->coeffs[0], 1.0, 1e-11, "polyfit_with_stats p[0]");
+    check_near(pf->coeffs[1], 1.0, 1e-11, "polyfit_with_stats p[1]");
+    check_near(pf->coeffs[2], 1.0, 1e-11, "polyfit_with_stats p[2]");
+    check_near(pf->df, 2.0, 1e-12, "polyfit_with_stats df");
+    check_near(pf->normr, 0.0, 1e-11, "polyfit_with_stats normr");
+    check_near(pf->rsquared, 1.0, 1e-11, "polyfit_with_stats rsquared");
+    check_near(pf->mu0, 0.0, 1e-14, "polyfit_with_stats uncentered mu0");
+    check_near(pf->mu1, 1.0, 1e-14, "polyfit_with_stats uncentered mu1");
+
+    // Centered fit with noisy linear data: y = 2x + 1 + noise
+    const keel::f64 xc[4] = {10.0, 11.0, 12.0, 13.0};
+    const keel::f64 yc[4] = {21.1, 22.9, 25.1, 26.9};
+    auto pfc = stem::poly::polyfit_with_stats(xc, yc, 1, true);
+    check(pfc.is_ok(), "polyfit_with_stats centered ok");
+    check_near(pfc->mu0, 11.5, 1e-12, "polyfit_with_stats centered mu0");
+    check(pfc->mu1 > 1.0, "polyfit_with_stats centered mu1");
+    check(pfc->normr > 0.0, "polyfit_with_stats centered normr > 0");
+    check_near(pfc->df, 2.0, 1e-12, "polyfit_with_stats centered df");
+
+    keel::f64 x_scaled[2] = {};
+    const keel::f64 xq[2] = {10.0, 11.5};
+    check(stem::poly::polyval_center(xq, pfc->mu0, pfc->mu1, x_scaled).is_ok(), "polyval_center ok");
+    keel::f64 delta[2] = {};
+    check(stem::poly::polyval_delta(
+              x_scaled,
+              keel::MatRef<keel::f64>(keel::ArrayRef<keel::f64>(pfc->r.data(), 4), 2, 2),
+              pfc->df, pfc->normr, delta)
+              .is_ok(),
+          "polyval_delta ok");
+    // At the mean xq[1]=11.5 (x_scaled=0), prediction std error is minimal and > normr/sqrt(df).
+    check(delta[1] > pfc->normr / keel::sqrt(pfc->df), "polyval_delta > residual std");
+    check(delta[0] > delta[1], "polyval_delta edge > center");
+
+    // Underdetermined case np > m
+    auto pfu = stem::poly::polyfit_with_stats(xq, keel::ArrayRef<keel::f64>(yc, 2), 4, false);
+    check(pfu.is_ok() && pfu->coeffs.size() == 5, "polyfit_with_stats underdetermined ok");
+
+    // latc2tf FIR and IIR
+    const keel::c64 k_arr[2] = {keel::c64(0.5, 0.0), keel::c64(-0.25, 0.0)};
+    auto l_fir = stem::poly::latc2tf(k_arr, stem::poly::LatticeMode::Fir);
+    check(l_fir.is_ok() && l_fir->num.size() == 3 && l_fir->den_is_unity, "latc2tf fir ok");
+    // J1 = [1, 0.5], J2 = [1, 0.5 - 0.25*0.5, -0.25] = [1, 0.375, -0.25]
+    check_near(l_fir->num[0].real(), 1.0, 1e-14, "latc2tf fir num[0]");
+    check_near(l_fir->num[1].real(), 0.375, 1e-14, "latc2tf fir num[1]");
+    check_near(l_fir->num[2].real(), -0.25, 1e-14, "latc2tf fir num[2]");
+
+    auto l_iir = stem::poly::latc2tf(k_arr, stem::poly::LatticeMode::Iir);
+    check(l_iir.is_ok() && l_iir->num.size() == 3 && l_iir->den.size() == 3 && !l_iir->den_is_unity,
+          "latc2tf iir ok");
+    check_near(l_iir->num[0].real(), 1.0, 1e-14, "latc2tf iir num[0]");
+    check_near(l_iir->num[1].real(), 0.0, 1e-14, "latc2tf iir num[1]");
+    check_near(l_iir->den[1].real(), 0.375, 1e-14, "latc2tf iir den[1]");
+
+    auto l_ap = stem::poly::latc2tf(k_arr, stem::poly::LatticeMode::Allpass);
+    check(l_ap.is_ok() && l_ap->num.size() == 3, "latc2tf allpass ok");
+    check_near(l_ap->num[0].real(), -0.25, 1e-14, "latc2tf allpass num[0]");
+    check_near(l_ap->num[1].real(), 0.375, 1e-14, "latc2tf allpass num[1]");
+    check_near(l_ap->num[2].real(), 1.0, 1e-14, "latc2tf allpass num[2]");
+
+    const keel::c64 v_arr[3] = {keel::c64(1.0, 0.0), keel::c64(2.0, 0.0), keel::c64(3.0, 0.0)};
+    auto l_lad = stem::poly::latc2tf_ladder(k_arr, v_arr);
+    check(l_lad.is_ok() && l_lad->num.size() == 3 && l_lad->den.size() == 3, "latc2tf_ladder ok");
+    // B0=[1], B1=[0.5, 1], B2=[-0.25, 0.375, 1] -> 1*[1] + 2*[0.5, 1] + 3*[-0.25, 0.375, 1] = [1.25, 3.125, 3]
+    check_near(l_lad->num[0].real(), 1.25, 1e-14, "latc2tf_ladder num[0]");
+    check_near(l_lad->num[1].real(), 3.125, 1e-14, "latc2tf_ladder num[1]");
+    check_near(l_lad->num[2].real(), 3.0, 1e-14, "latc2tf_ladder num[2]");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -490,6 +565,7 @@ int main(int argc, char** argv) {
     test_polyfit_and_pade();
     test_residue_and_residuez();
     test_deriv_product_and_tf_zp();
+    test_polyfit_stats_polyval_delta_and_latc2tf();
     if (g_failures == 0) {
         keel::println("ALL stem::poly TESTS PASSED");
         return 0;
