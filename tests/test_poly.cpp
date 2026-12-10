@@ -553,6 +553,60 @@ void test_polyfit_stats_polyval_delta_and_latc2tf() {
     check_near(l_lad->num[2].real(), 3.0, 1e-14, "latc2tf_ladder num[2]");
 }
 
+void test_wave3b2_poly() {
+    // roots magnitude-descending order: (s-3)(s-2)(s-1) = s^3 - 6s^2 + 11s - 6
+    const keel::f64 rc[4] = {1.0, -6.0, 11.0, -6.0};
+    auto rr = stem::poly::roots(rc);
+    check(rr.is_ok() && rr->size() == 3, "roots count 3");
+    check_near((*rr)[0].real(), 3.0, 1e-12, "roots[0] == 3");
+    check_near((*rr)[1].real(), 2.0, 1e-12, "roots[1] == 2");
+    check_near((*rr)[2].real(), 1.0, 1e-12, "roots[2] == 1");
+
+    // polyfit_with_stats QR sign convention (negative diagonal of R)
+    const keel::f64 xq[5] = {1.0, 2.0, 3.0, 4.0, 5.0};
+    const keel::f64 yq[5] = {2.1, 3.9, 6.2, 8.0, 9.9};
+    auto pfs = stem::poly::polyfit_with_stats(xq, yq, 1, false);
+    check(pfs.is_ok() && pfs->coeffs.size() == 2 && pfs->r.size() == 4, "polyfit_with_stats qr ok");
+    check(pfs->r[0] < 0.0 && pfs->r[3] < 0.0, "polyfit_with_stats QR diagonal negative");
+    check_near(pfs->df, 3.0, 1e-14, "polyfit_with_stats df == 3");
+    check(pfs->normr > 0.0, "polyfit_with_stats normr > 0");
+
+    // inv_residue simple and repeated poles + custom tol
+    const keel::c64 r_s[2] = {keel::c64(2.0, 0.0), keel::c64(-1.0, 0.0)};
+    const keel::c64 p_s[2] = {keel::c64(-1.0, 0.0), keel::c64(-2.0, 0.0)};
+    const keel::c64 k_s[1] = {keel::c64(3.0, 0.0)};
+    auto ir = stem::poly::inv_residue(r_s, p_s, k_s);
+    check(ir.is_ok() && ir->b.size() == 3 && ir->a.size() == 3, "inv_residue simple ok");
+    check_near(ir->b[0].real(), 3.0, 1e-12, "inv_residue b[0]");
+    check_near(ir->b[1].real(), 10.0, 1e-12, "inv_residue b[1]");
+    check_near(ir->b[2].real(), 9.0, 1e-12, "inv_residue b[2]");
+    check_near(ir->a[0].real(), 1.0, 1e-12, "inv_residue a[0]");
+    check_near(ir->a[1].real(), 3.0, 1e-12, "inv_residue a[1]");
+    check_near(ir->a[2].real(), 2.0, 1e-12, "inv_residue a[2]");
+
+    // Repeated pole: 0/(s+1) + 1/(s+1)^2 = 1/(s^2 + 2s + 1)
+    const keel::c64 r_rep[2] = {keel::c64(0.0, 0.0), keel::c64(1.0, 0.0)};
+    const keel::c64 p_rep[2] = {keel::c64(-1.0, 0.0), keel::c64(-1.0, 0.0)};
+    auto ir_rep = stem::poly::inv_residue(r_rep, p_rep, {}, nullptr, 1e-4);
+    check(ir_rep.is_ok() && ir_rep->b.size() == 1 && ir_rep->a.size() == 3, "inv_residue repeated ok");
+    check_near(ir_rep->b[0].real(), 1.0, 1e-12, "inv_residue rep b[0]");
+    check_near(ir_rep->a[1].real(), 2.0, 1e-12, "inv_residue rep a[1]");
+
+    // inv_residuez roundtrip with residuez
+    const keel::f64 bz[3] = {1.0, 2.0, 0.5};
+    const keel::f64 az[3] = {1.0, -0.75, 0.125};
+    auto fz = stem::poly::residuez(bz, az);
+    check(fz.is_ok(), "residuez forward ok");
+    keel::Array<keel::c64> kz(fz->k.size());
+    for (keel::usize i = 0; i < fz->k.size(); ++i) kz[i] = keel::c64(fz->k[i], 0.0);
+    auto iz = stem::poly::inv_residuez(fz->r.as_ref(), fz->p.as_ref(), kz.as_ref());
+    check(iz.is_ok() && iz->b.size() == 3 && iz->a.size() == 3, "inv_residuez roundtrip sizes");
+    for (keel::usize i = 0; i < 3; ++i) {
+        check_near(iz->b[i].real(), bz[i], 1e-11, "inv_residuez b roundtrip");
+        check_near(iz->a[i].real(), az[i], 1e-11, "inv_residuez a roundtrip");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -566,6 +620,7 @@ int main(int argc, char** argv) {
     test_residue_and_residuez();
     test_deriv_product_and_tf_zp();
     test_polyfit_stats_polyval_delta_and_latc2tf();
+    test_wave3b2_poly();
     if (g_failures == 0) {
         keel::println("ALL stem::poly TESTS PASSED");
         return 0;

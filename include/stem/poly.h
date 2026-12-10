@@ -121,7 +121,7 @@ struct DerivRatioResult {
 
 struct PolyfitStatsResult {
     Array<f64> coeffs;
-    Array<f64> r; ///< Upper-triangular Cholesky factor of V'V, column-major (np x np)
+    Array<f64> r; ///< Upper-triangular Householder QR R factor of Vandermonde V, column-major (np x np)
     f64 df = 0.0;
     f64 normr = 0.0;
     f64 rsquared = 0.0;
@@ -201,6 +201,22 @@ struct ResidueResult {
 /// s-domain partial fraction expansion of B(s) / A(s) (descending powers of s).
 /// Supports both simple and repeated poles.
 [[nodiscard]] Result<ResidueResult> residue(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc = nullptr);
+
+struct InvResidueResult {
+    Array<c64> b; ///< Numerator polynomial B(s) (descending powers of s)
+    Array<c64> a; ///< Denominator polynomial A(s) (descending powers of s)
+};
+
+/// Inverse s-domain partial fraction synthesis reconstructing B(s)/A(s) from (r, p, k)
+/// with optional pole-grouping relative tolerance `tol` (`0.0` uses default `1e-5`).
+[[nodiscard]] Result<InvResidueResult> inv_residue(ArrayRef<c64> r, ArrayRef<c64> p,
+                                                   ArrayRef<c64> k, Allocator* alloc = nullptr,
+                                                   f64 tol = 0.0);
+
+/// Inverse z-domain partial fraction synthesis reconstructing B(z^-1)/A(z^-1) from (r, p, k).
+[[nodiscard]] Result<InvResidueResult> inv_residuez(ArrayRef<c64> r, ArrayRef<c64> p,
+                                                    ArrayRef<c64> k, Allocator* alloc = nullptr,
+                                                    f64 tol = 0.0);
 
 /// z-domain partial fraction expansion of B(z^-1) / A(z^-1) (ascending powers of z^-1).
 /// Supports both simple and repeated poles.

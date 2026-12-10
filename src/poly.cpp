@@ -529,6 +529,32 @@ Result<Array<c64>> roots(ArrayRef<c64> coeffs, Allocator* alloc) {
         return ErrorCode::NotConverged;
     }
 
+    // Order non-zero roots by descending magnitude (matching the reference engine convention).
+    if (n >= 2) {
+        for (usize i = 1; i < n; ++i) {
+            const c64 key = r[i];
+            const f64 key_mag = abs(key);
+            usize j = i;
+            while (j > 0) {
+                const c64 prev = r[j - 1];
+                const f64 prev_mag = abs(prev);
+                const f64 tol = 1e-12 * max(1.0, max(key_mag, prev_mag));
+                bool greater = false;
+                if (keel::abs(key_mag - prev_mag) > tol) {
+                    greater = (key_mag > prev_mag);
+                } else if (keel::abs(key.real() - prev.real()) > tol) {
+                    greater = (key.real() > prev.real());
+                } else {
+                    greater = (key.imag() > prev.imag());
+                }
+                if (!greater) break;
+                r[j] = prev;
+                --j;
+            }
+            r[j] = key;
+        }
+    }
+
     Array<c64> out(alloc);
     out.resize(orig_zeros + n);
     for (usize i = 0; i < orig_zeros; ++i) out[i] = c64(0.0, 0.0);
@@ -948,84 +974,82 @@ Error polyfit_core_stats(const f64* xx, const f64* yd, usize m, i32 deg,
 
     Array<f64> v(m * np, salloc);
     for (usize i = 0; i < m; ++i) {
-        for (usize j = 0; j < np; ++j) {
-            v[j * m + i] = keel::pow(xx[i], as<f64>(as<i32>(deg) - as<i32>(j)));
+        f64 p_val = 1.0;
+        for (usize jj = np; jj > 0; --jj) {
+            v[(jj - 1) * m + i] = p_val;
+            p_val *= xx[i];
         }
     }
 
-    Array<f64> vtv(np * np, salloc);
-    for (usize r = 0; r < np; ++r) {
-        for (usize c = 0; c < np; ++c) {
-            f64 s = 0.0;
-            for (usize i = 0; i < m; ++i) {
-                s += v[r * m + i] * v[c * m + i];
-            }
-            vtv[c * np + r] = s;
-        }
-    }
+    Array<f64> rhs(m, salloc);
+    for (usize i = 0; i < m; ++i) rhs[i] = yd[i];
 
-    Array<f64> vty(np, salloc);
-    for (usize r = 0; r < np; ++r) {
-        f64 s = 0.0;
-        for (usize i = 0; i < m; ++i) {
-            s += v[r * m + i] * yd[i];
-        }
-        vty[r] = s;
-    }
-
-    Array<f64> aug(np * (np + 1), salloc);
-    for (usize r = 0; r < np; ++r) {
-        for (usize c = 0; c < np; ++c) aug[r * (np + 1) + c] = vtv[c * np + r];
-        aug[r * (np + 1) + np] = vty[r];
-    }
-
+    // Householder QR with LAPACK sign convention alpha = -copysign(||x||, x[0]).
     for (usize k = 0; k < np; ++k) {
-        usize max_row = k;
-        f64 max_val = keel::abs(aug[k * (np + 1) + k]);
-        for (usize r = k + 1; r < np; ++r) {
-            const f64 av = keel::abs(aug[r * (np + 1) + k]);
-            if (av > max_val) {
-                max_val = av;
-                max_row = r;
-            }
+        f64 norm2 = 0.0;
+        for (usize i = k; i < m; ++i) {
+            const f64 val = v[k * m + i];
+            norm2 += val * val;
         }
-        if (max_row != k) {
-            for (usize c = 0; c <= np; ++c) {
-                swap(aug[k * (np + 1) + c], aug[max_row * (np + 1) + c]);
-            }
-        }
-        const f64 pivot = aug[k * (np + 1) + k];
-        if (keel::abs(pivot) < 1e-15) {
+        const f64 norm_x = keel::sqrt(norm2);
+        if (norm_x == 0.0) {
             return ErrorCode::Singular;
         }
-        for (usize c = k; c <= np; ++c) aug[k * (np + 1) + c] /= pivot;
-        for (usize r = 0; r < np; ++r) {
-            if (r == k) continue;
-            const f64 f = aug[r * (np + 1) + k];
-            for (usize c = k; c <= np; ++c) aug[r * (np + 1) + c] -= f * aug[k * (np + 1) + c];
+        const f64 akk = v[k * m + k];
+        const f64 alpha = (akk >= 0.0) ? -norm_x : norm_x;
+        const f64 v0 = akk - alpha;
+        v[k * m + k] = v0;
+
+        f64 v_norm2 = v0 * v0;
+        for (usize i = k + 1; i < m; ++i) {
+            const f64 vi = v[k * m + i];
+            v_norm2 += vi * vi;
+        }
+        if (v_norm2 > 0.0) {
+            const f64 beta = 2.0 / v_norm2;
+            for (usize c = k + 1; c < np; ++c) {
+                f64 dot = 0.0;
+                for (usize i = k; i < m; ++i) dot += v[k * m + i] * v[c * m + i];
+                const f64 scale = beta * dot;
+                for (usize i = k; i < m; ++i) v[c * m + i] -= scale * v[k * m + i];
+            }
+            f64 dot_y = 0.0;
+            for (usize i = k; i < m; ++i) dot_y += v[k * m + i] * rhs[i];
+            const f64 scale_y = beta * dot_y;
+            for (usize i = k; i < m; ++i) rhs[i] -= scale_y * v[k * m + i];
+        }
+        v[k * m + k] = alpha;
+    }
+
+    f64 max_diag = 0.0;
+    for (usize k = 0; k < np; ++k) {
+        const f64 d = keel::abs(v[k * m + k]);
+        if (d > max_diag) max_diag = d;
+    }
+    const f64 diag_tol = 1e-14 * max(1.0, max_diag);
+    for (usize k = 0; k < np; ++k) {
+        if (keel::abs(v[k * m + k]) <= diag_tol) {
+            return ErrorCode::Singular;
         }
     }
-    for (usize j = 0; j < np; ++j) p_out[j] = aug[j * (np + 1) + np];
 
     for (usize i = 0; i < np * np; ++i) r_out[i] = 0.0;
-    for (usize j = 0; j < np; ++j) {
-        f64 d = vtv[j * np + j];
-        for (usize k = 0; k < j; ++k) d -= r_out[k + j * np] * r_out[k + j * np];
-        d = (d > 0.0) ? keel::sqrt(d) : 0.0;
-        r_out[j + j * np] = d;
-        for (usize i = j + 1; i < np; ++i) {
-            f64 s = vtv[i * np + j];
-            for (usize k = 0; k < j; ++k) s -= r_out[k + j * np] * r_out[k + i * np];
-            r_out[j + i * np] = (d != 0.0) ? (s / d) : 0.0;
+    for (usize col = 0; col < np; ++col) {
+        for (usize row = 0; row <= col; ++row) {
+            r_out[row + col * np] = v[col * m + row];
         }
+    }
+
+    for (usize kk = np; kk > 0; --kk) {
+        const usize k = kk - 1;
+        f64 s = rhs[k];
+        for (usize c = k + 1; c < np; ++c) s -= r_out[k + c * np] * p_out[c];
+        p_out[k] = s / r_out[k + k * np];
     }
 
     f64 ss = 0.0;
-    for (usize i = 0; i < m; ++i) {
-        f64 yi = 0.0;
-        for (usize j = 0; j < np; ++j) yi += v[j * m + i] * p_out[j];
-        const f64 e = yd[i] - yi;
-        ss += e * e;
+    for (usize i = np; i < m; ++i) {
+        ss += rhs[i] * rhs[i];
     }
     normr = keel::sqrt(ss);
     df = (m > np) ? as<f64>(m - np) : 0.0;
@@ -1443,6 +1467,187 @@ Result<ResidueResult> residue(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc
             out.p.push_back(g.p);
         }
     }
+    return out;
+}
+
+namespace {
+
+Error assign_pole_groups(ArrayRef<c64> p, f64 tol, Array<usize>& group_id, Array<usize>& mult_power,
+                         Array<c64>& group_pole, Allocator* salloc) {
+    if (!is_finite(tol) || tol < 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 pole_tol = (tol > 0.0) ? tol : 1e-5;
+    const usize n = p.size();
+    group_id.resize(n);
+    mult_power.resize(n);
+    group_pole.clear();
+    Array<usize> group_counts(salloc);
+    for (usize i = 0; i < n; ++i) {
+        usize matched = kInvalidIndex;
+        for (usize g = 0; g < group_pole.size(); ++g) {
+            const f64 scale = max(1.0, max(abs(p[i]), abs(group_pole[g])));
+            if (abs(p[i] - group_pole[g]) < pole_tol * scale) {
+                matched = g;
+                break;
+            }
+        }
+        if (matched == kInvalidIndex) {
+            matched = group_pole.size();
+            group_pole.push_back(p[i]);
+            group_counts.push_back(1);
+        } else {
+            ++group_counts[matched];
+        }
+        group_id[i] = matched;
+        mult_power[i] = group_counts[matched];
+    }
+    return Error::ok();
+}
+
+Array<c64> poly_from_z_poles(ArrayRef<c64> poles, Allocator* alloc) {
+    Array<c64> out(alloc);
+    out.resize(poles.size() + 1);
+    out[0] = c64(1.0, 0.0);
+    for (usize i = 1; i < out.size(); ++i) out[i] = c64(0.0, 0.0);
+    for (usize k = 0; k < poles.size(); ++k) {
+        const c64 pk = poles[k];
+        for (usize j = k + 1; j > 0; --j) {
+            out[j] -= pk * out[j - 1];
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+Result<InvResidueResult> inv_residue(ArrayRef<c64> r, ArrayRef<c64> p, ArrayRef<c64> k,
+                                     Allocator* alloc, f64 tol) {
+    if (r.size() != p.size() || !all_finite_c64(r) || !all_finite_c64(p) || !all_finite_c64(k)) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize n = p.size();
+    InvResidueResult out{Array<c64>(alloc), Array<c64>(alloc)};
+    out.a = from_roots_c64(p, alloc);
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    Array<usize> group_id(salloc), mult_power(salloc);
+    Array<c64> group_pole(salloc);
+    KEEL_TRY(assign_pole_groups(p, tol, group_id, mult_power, group_pole, salloc));
+
+    const usize ka_len = k.empty() ? 0 : (k.size() + out.a.size() - 1);
+    const usize b_len = max(max(usize{1}, n), ka_len);
+    Array<c64> b_acc(b_len, c64(0.0, 0.0), salloc);
+
+    if (!k.empty()) {
+        const usize offset = b_len - ka_len;
+        for (usize i = 0; i < k.size(); ++i) {
+            for (usize j = 0; j < out.a.size(); ++j) {
+                b_acc[offset + i + j] += k[i] * out.a[j];
+            }
+        }
+    }
+
+    Array<c64> other(salloc);
+    other.reserve(n);
+    for (usize i = 0; i < n; ++i) {
+        const usize g = group_id[i];
+        const usize j_pow = mult_power[i];
+        other.clear();
+        usize skipped = 0;
+        for (usize idx = 0; idx < n; ++idx) {
+            if (group_id[idx] == g && skipped < j_pow) {
+                ++skipped;
+                continue;
+            }
+            other.push_back(group_pole[group_id[idx]]);
+        }
+        Array<c64> term = from_roots_c64(other.as_ref(), salloc);
+        const usize offset = b_len - term.size();
+        for (usize t = 0; t < term.size(); ++t) {
+            b_acc[offset + t] += r[i] * term[t];
+        }
+    }
+
+    f64 max_b = 0.0;
+    for (usize i = 0; i < b_len; ++i) {
+        const f64 av = abs(b_acc[i]);
+        if (av > max_b) max_b = av;
+    }
+    const f64 trim_tol = 1e-14 * max(1.0, max_b);
+    usize lo = 0;
+    while (lo + 1 < b_len && abs(b_acc[lo]) <= trim_tol) ++lo;
+    out.b.resize(b_len - lo);
+    for (usize i = lo; i < b_len; ++i) {
+        out.b[i - lo] = b_acc[i];
+    }
+    return out;
+}
+
+Result<InvResidueResult> inv_residuez(ArrayRef<c64> r, ArrayRef<c64> p, ArrayRef<c64> k,
+                                      Allocator* alloc, f64 tol) {
+    if (r.size() != p.size() || !all_finite_c64(r) || !all_finite_c64(p) || !all_finite_c64(k)) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize n = p.size();
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    Array<usize> group_id(salloc), mult_power(salloc);
+    Array<c64> group_pole(salloc);
+    KEEL_TRY(assign_pole_groups(p, tol, group_id, mult_power, group_pole, salloc));
+
+    Array<c64> full_a = poly_from_z_poles(p, salloc);
+    const usize ka_len = k.empty() ? 0 : (k.size() + full_a.size() - 1);
+    const usize b_len = max(max(usize{1}, n + 1), ka_len);
+    Array<c64> b_acc(b_len, c64(0.0, 0.0), salloc);
+
+    if (!k.empty()) {
+        for (usize i = 0; i < k.size(); ++i) {
+            for (usize j = 0; j < full_a.size(); ++j) {
+                b_acc[i + j] += k[i] * full_a[j];
+            }
+        }
+    }
+
+    Array<c64> other(salloc);
+    other.reserve(n);
+    for (usize i = 0; i < n; ++i) {
+        const usize g = group_id[i];
+        const usize j_pow = mult_power[i];
+        other.clear();
+        usize skipped = 0;
+        for (usize idx = 0; idx < n; ++idx) {
+            if (group_id[idx] == g && skipped < j_pow) {
+                ++skipped;
+                continue;
+            }
+            other.push_back(group_pole[group_id[idx]]);
+        }
+        Array<c64> term = poly_from_z_poles(other.as_ref(), salloc);
+        for (usize t = 0; t < term.size(); ++t) {
+            b_acc[t] += r[i] * term[t];
+        }
+    }
+
+    f64 max_b = 0.0;
+    for (usize i = 0; i < b_len; ++i) max_b = max(max_b, abs(b_acc[i]));
+    const f64 b_tol = 1e-14 * max(1.0, max_b);
+    usize b_end = b_len;
+    while (b_end > 1 && abs(b_acc[b_end - 1]) <= b_tol) --b_end;
+
+    usize a_end = full_a.size();
+    while (a_end > 1 && abs(full_a[a_end - 1]) <= 1e-14) --a_end;
+
+    InvResidueResult out{Array<c64>(alloc), Array<c64>(alloc)};
+    out.b.resize(b_end);
+    for (usize i = 0; i < b_end; ++i) out.b[i] = b_acc[i];
+    out.a.resize(a_end);
+    for (usize i = 0; i < a_end; ++i) out.a[i] = full_a[i];
     return out;
 }
 
