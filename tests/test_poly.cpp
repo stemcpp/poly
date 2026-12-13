@@ -1,3 +1,4 @@
+#include <keel/core.h>
 #include <keel/format.h>
 #include <keel/math.h>
 #include <stem/poly.h>
@@ -358,7 +359,7 @@ void dump_reference() {
     const keel::f64 pv_c[5] = {2.5, -1.25, 0.0, 3.75, -4.5};
     const keel::f64 pv_x[4] = {-2.5, 0.0, 1.5, 3.25};
     keel::f64 pv_out[4];
-    (void)stem::poly::polyval_batch(pv_c, pv_x, pv_out);
+    keel::discard(stem::poly::polyval_batch(pv_c, pv_x, pv_out));
     dump_f64_array("polyval_batch", pv_out);
 
     const keel::c64 hd_c[4] = {
