@@ -516,6 +516,70 @@ Result<Array<c64>> roots(ArrayRef<c64> coeffs, Allocator* alloc) {
             if (!is_finite(max_res) || max_res > 1e-3) {
                 return ErrorCode::NotConverged;
             }
+
+            // Cluster nearly coincident roots and refine genuine m-fold roots via p^{(m-1)}(z) = 0,
+            // accepting ONLY if global monic polynomial reconstruction matches cs to machine precision.
+            f64 coeff_norm = 0.0;
+            for (usize k = 0; k < m; ++k) {
+                coeff_norm = max(coeff_norm, abs(cs[k]));
+            }
+            auto max_poly_err = [&](ArrayRef<c64> roots_v) -> f64 {
+                Array<c64> p(m, c64(0.0, 0.0), salloc);
+                p[0] = c64(1.0, 0.0);
+                for (usize k = 0; k < n; ++k) {
+                    const c64 rk = roots_v[k];
+                    for (usize j = k + 1; j >= 1; --j) {
+                        p[j] -= rk * p[j - 1];
+                    }
+                }
+                f64 max_e = 0.0;
+                for (usize i = 0; i < m; ++i) {
+                    const f64 e = abs(p[i] - cs[i]);
+                    if (!is_finite(e)) return Limits<f64>::infinity();
+                    if (e > max_e) max_e = e;
+                }
+                return max_e;
+            };
+            f64 err_before = max_poly_err(r.as_ref());
+            Array<u8> clustered(n, u8{0}, salloc);
+            Array<usize> members(salloc);
+            Array<c64> r_cand(n, c64(0.0, 0.0), salloc);
+            for (usize i = 0; i < n; ++i) {
+                if (clustered[i] != 0) continue;
+                members.clear();
+                members.push_back(i);
+                clustered[i] = 1;
+                for (usize head = 0; head < members.size(); ++head) {
+                    const c64 anchor = r[members[head]];
+                    for (usize j = 0; j < n; ++j) {
+                        if (clustered[j] != 0) continue;
+                        const f64 scale = max(1.0, max(abs(anchor), abs(r[j])));
+                        if (abs(anchor - r[j]) <= 2e-3 * scale) {
+                            clustered[j] = 1;
+                            members.push_back(j);
+                        }
+                    }
+                }
+                const usize mult = members.size();
+                if (mult < 2) continue;
+                c64 centroid(0.0, 0.0);
+                for (usize k = 0; k < mult; ++k) {
+                    centroid += r[members[k]];
+                }
+                centroid /= as<f64>(mult);
+                const c64 refined = refine_multiple_root_real_poly(
+                    ArrayRef<c64>(cs.data(), m), centroid, mult, salloc);
+                for (usize k = 0; k < n; ++k) r_cand[k] = r[k];
+                for (usize k = 0; k < mult; ++k) r_cand[members[k]] = refined;
+                const f64 err_after = max_poly_err(r_cand.as_ref());
+                if (is_finite(err_after) && err_after <= 1e-11 * coeff_norm &&
+                    err_after < err_before) {
+                    for (usize k = 0; k < mult; ++k) {
+                        r[members[k]] = refined;
+                    }
+                    err_before = err_after;
+                }
+            }
         }
 
         if (s_exp != 0) {
